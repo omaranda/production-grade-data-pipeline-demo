@@ -1,0 +1,29 @@
+# AWS SDK
+boto3>=1.34.0
+botocore>=1.34.0
+
+# Data Processing
+pandas>=2.1.0
+numpy>=1.24.0
+
+# Data Validation
+pydantic>=2.5.0
+
+# Database
+psycopg2-binary>=2.9.9
+
+# HTTP Requests
+requests>=2.31.0
+
+# Fake Data Generation
+Faker>=22.0.0
+
+# Environment Management
+python-dotenv>=1.0.0
+
+# Logging
+python-json-logger>=2.0.7
+
+# Date/Time
+python-dateutil>=2.8.2
+pytz>=2023.3
