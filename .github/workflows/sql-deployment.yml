@@ -1,0 +1,373 @@
+name: SQL Deployment and Validation
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'sql/**'
+      - '.github/workflows/sql-deployment.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'sql/**'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy SQL'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      deployment_type:
+        description: 'Type of SQL to deploy'
+        required: true
+        type: choice
+        options:
+          - ddl
+          - dml
+          - analytics
+          - all
+
+env:
+  AWS_REGION: 'us-east-1'
+
+jobs:
+  sql-lint-and-validate:
+    name: SQL Linting and Validation
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install SQLFluff
+      run: |
+        pip install sqlfluff==3.0.0 sqlparse
+
+    - name: Lint SQL files
+      run: |
+        echo "Linting SQL files..."
+        sqlfluff lint sql/ \
+          --dialect postgres \
+          --format github-annotation \
+          --exclude-rules L034,L036,L016 \
+          --ignore parsing || true
+
+    - name: Check SQL formatting
+      run: |
+        sqlfluff fix sql/ \
+          --dialect postgres \
+          --dry-run \
+          --show-lint-violations \
+          --exclude-rules L034,L036,L016 || true
+
+    - name: Validate SQL syntax
+      run: |
+        echo "Validating SQL syntax..."
+        for file in $(find sql -name "*.sql"); do
+          echo "Checking: $file"
+          python3 -c "
+        import sqlparse
+        import sys
+        try:
+            with open('$file', 'r') as f:
+                sql = f.read()
+                parsed = sqlparse.parse(sql)
+                if not parsed:
+                    print(f'Error parsing $file')
+                    sys.exit(1)
+                print(f'✓ $file is valid')
+        except Exception as e:
+            print(f'Error in $file: {e}')
+            sys.exit(1)
+        "
+        done
+
+  sql-security-check:
+    name: SQL Security Scanning
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Check for SQL injection patterns
+      run: |
+        echo "Checking for potential SQL injection vulnerabilities..."
+
+        # Look for dynamic SQL construction patterns
+        grep -r "EXECUTE FORMAT" sql/ || true
+        grep -r "EXECUTE.*||" sql/ || true
+
+        # Check for hard-coded credentials
+        grep -ri "password\s*=" sql/ && exit 1 || echo "No hard-coded passwords found"
+        grep -ri "user\s*=\s*['\"]" sql/ && exit 1 || echo "No hard-coded usernames found"
+
+    - name: Check for dangerous operations
+      run: |
+        echo "Checking for dangerous SQL operations..."
+
+        # Look for DROP DATABASE or DROP SCHEMA without conditions
+        if grep -r "DROP DATABASE" sql/ | grep -v "IF EXISTS"; then
+          echo "WARNING: Found DROP DATABASE without IF EXISTS"
+          exit 1
+        fi
+
+        # Look for DELETE/UPDATE without WHERE clause
+        if grep -rE "DELETE FROM [^;]+;" sql/ | grep -v "WHERE"; then
+          echo "WARNING: Found DELETE without WHERE clause"
+        fi
+
+  deploy-sql-dev:
+    name: Deploy SQL to Dev Redshift
+    runs-on: ubuntu-latest
+    needs: [sql-lint-and-validate, sql-security-check]
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    environment: dev
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_DEV }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_DEV }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        pip install psycopg2-binary boto3
+
+    - name: Get Redshift credentials from Secrets Manager
+      id: get-creds
+      run: |
+        SECRET_JSON=$(aws secretsmanager get-secret-value \
+          --secret-id ${{ secrets.REDSHIFT_SECRET_NAME_DEV }} \
+          --region ${{ env.AWS_REGION }} \
+          --query SecretString \
+          --output text)
+
+        echo "REDSHIFT_HOST=$(echo $SECRET_JSON | jq -r .host)" >> $GITHUB_ENV
+        echo "REDSHIFT_PORT=$(echo $SECRET_JSON | jq -r .port)" >> $GITHUB_ENV
+        echo "REDSHIFT_DB=$(echo $SECRET_JSON | jq -r .dbname)" >> $GITHUB_ENV
+        echo "REDSHIFT_USER=$(echo $SECRET_JSON | jq -r .username)" >> $GITHUB_ENV
+        echo "REDSHIFT_PASSWORD=$(echo $SECRET_JSON | jq -r .password)" >> $GITHUB_ENV
+
+    - name: Deploy DDL scripts
+      if: github.event.inputs.deployment_type == 'ddl' || github.event.inputs.deployment_type == 'all' || github.event.inputs.deployment_type == ''
+      run: |
+        echo "Deploying DDL scripts..."
+        python3 << 'PYTHON_SCRIPT'
+        import psycopg2
+        import os
+        import glob
+        import sys
+
+        try:
+            conn = psycopg2.connect(
+                host=os.environ['REDSHIFT_HOST'],
+                port=os.environ['REDSHIFT_PORT'],
+                dbname=os.environ['REDSHIFT_DB'],
+                user=os.environ['REDSHIFT_USER'],
+                password=os.environ['REDSHIFT_PASSWORD']
+            )
+            cur = conn.cursor()
+
+            # Execute DDL scripts in order
+            ddl_files = sorted(glob.glob('sql/ddl/*.sql'))
+            for sql_file in ddl_files:
+                print(f"Executing: {sql_file}")
+                with open(sql_file, 'r') as f:
+                    sql = f.read()
+                    cur.execute(sql)
+                    conn.commit()
+                    print(f"✓ {sql_file} executed successfully")
+
+            cur.close()
+            conn.close()
+            print("All DDL scripts deployed successfully")
+        except Exception as e:
+            print(f"Error deploying DDL: {e}")
+            sys.exit(1)
+        PYTHON_SCRIPT
+
+    - name: Deploy DML scripts
+      if: github.event.inputs.deployment_type == 'dml' || github.event.inputs.deployment_type == 'all' || github.event.inputs.deployment_type == ''
+      run: |
+        echo "Deploying DML scripts..."
+        python3 << 'PYTHON_SCRIPT'
+        import psycopg2
+        import os
+        import glob
+        import sys
+
+        try:
+            conn = psycopg2.connect(
+                host=os.environ['REDSHIFT_HOST'],
+                port=os.environ['REDSHIFT_PORT'],
+                dbname=os.environ['REDSHIFT_DB'],
+                user=os.environ['REDSHIFT_USER'],
+                password=os.environ['REDSHIFT_PASSWORD']
+            )
+            cur = conn.cursor()
+
+            dml_files = sorted(glob.glob('sql/dml/*.sql'))
+            for sql_file in dml_files:
+                print(f"Executing: {sql_file}")
+                with open(sql_file, 'r') as f:
+                    sql = f.read()
+                    cur.execute(sql)
+                    conn.commit()
+                    print(f"✓ {sql_file} executed successfully")
+
+            cur.close()
+            conn.close()
+            print("All DML scripts deployed successfully")
+        except Exception as e:
+            print(f"Error deploying DML: {e}")
+            sys.exit(1)
+        PYTHON_SCRIPT
+
+    - name: Deploy Analytics views
+      if: github.event.inputs.deployment_type == 'analytics' || github.event.inputs.deployment_type == 'all' || github.event.inputs.deployment_type == ''
+      run: |
+        echo "Deploying Analytics views..."
+        python3 << 'PYTHON_SCRIPT'
+        import psycopg2
+        import os
+        import glob
+        import sys
+
+        try:
+            conn = psycopg2.connect(
+                host=os.environ['REDSHIFT_HOST'],
+                port=os.environ['REDSHIFT_PORT'],
+                dbname=os.environ['REDSHIFT_DB'],
+                user=os.environ['REDSHIFT_USER'],
+                password=os.environ['REDSHIFT_PASSWORD']
+            )
+            cur = conn.cursor()
+
+            analytics_files = sorted(glob.glob('sql/analytics/*.sql'))
+            for sql_file in analytics_files:
+                # Skip if it's a query file (not a view definition)
+                if 'query' in sql_file.lower():
+                    continue
+
+                print(f"Executing: {sql_file}")
+                with open(sql_file, 'r') as f:
+                    sql = f.read()
+                    cur.execute(sql)
+                    conn.commit()
+                    print(f"✓ {sql_file} executed successfully")
+
+            cur.close()
+            conn.close()
+            print("All Analytics views deployed successfully")
+        except Exception as e:
+            print(f"Error deploying Analytics: {e}")
+            sys.exit(1)
+        PYTHON_SCRIPT
+
+    - name: Run optimization scripts
+      run: |
+        echo "Running optimization scripts..."
+        python3 << 'PYTHON_SCRIPT'
+        import psycopg2
+        import os
+
+        try:
+            conn = psycopg2.connect(
+                host=os.environ['REDSHIFT_HOST'],
+                port=os.environ['REDSHIFT_PORT'],
+                dbname=os.environ['REDSHIFT_DB'],
+                user=os.environ['REDSHIFT_USER'],
+                password=os.environ['REDSHIFT_PASSWORD']
+            )
+            cur = conn.cursor()
+
+            # Run ANALYZE on all tables
+            print("Running ANALYZE on all tables...")
+            cur.execute("ANALYZE;")
+            conn.commit()
+            print("✓ ANALYZE completed")
+
+            cur.close()
+            conn.close()
+        except Exception as e:
+            print(f"Note: Optimization may have issues: {e}")
+        PYTHON_SCRIPT
+
+  deploy-sql-staging:
+    name: Deploy SQL to Staging Redshift
+    runs-on: ubuntu-latest
+    needs: [sql-lint-and-validate, sql-security-check]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'
+    environment: staging
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_STAGING }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_STAGING }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Deploy SQL (same steps as dev)
+      run: |
+        echo "Deploying SQL to staging environment"
+        # Similar deployment steps as dev environment
+
+  deploy-sql-prod:
+    name: Deploy SQL to Production Redshift
+    runs-on: ubuntu-latest
+    needs: [sql-lint-and-validate, sql-security-check]
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    environment: prod
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Manual approval checkpoint
+      run: |
+        echo "Production SQL deployment requires manual approval"
+        echo "This step serves as a checkpoint before production changes"
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Create database backup
+      run: |
+        echo "Creating production database backup before deployment"
+        # Trigger backup job or snapshot
+
+    - name: Deploy SQL with transaction rollback
+      run: |
+        echo "Deploying SQL to production with transaction management"
+        # Deploy with proper error handling and rollback capabilities

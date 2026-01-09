@@ -1,0 +1,332 @@
+name: Deploy EMR Jobs
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'etl/emr_jobs/**'
+      - 'python/**'
+      - '.github/workflows/deploy-emr.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - deploy
+          - run
+
+env:
+  AWS_REGION: 'us-east-1'
+  SPARK_VERSION: '3.4.0'
+
+jobs:
+  package-emr-jobs:
+    name: Package EMR Spark Jobs
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Package EMR jobs
+      run: |
+        mkdir -p dist/emr
+
+        # Package Python dependencies
+        cd python
+        zip -r ../dist/emr/python-modules.zip .
+        cd ..
+
+        # Copy EMR Spark job scripts
+        if [ -d "etl/emr_jobs" ]; then
+          cp -r etl/emr_jobs/*.py dist/emr/
+        fi
+
+        # Create configuration files
+        cat > dist/emr/bootstrap.sh << 'EOF'
+        #!/bin/bash
+        # EMR Bootstrap script
+        sudo python3 -m pip install --upgrade pip
+        sudo python3 -m pip install boto3 pandas numpy pyspark
+        EOF
+
+        chmod +x dist/emr/bootstrap.sh
+
+        echo "EMR packages created:"
+        ls -lh dist/emr/
+
+    - name: Upload EMR artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: emr-deployment-package
+        path: dist/emr/
+        retention-days: 30
+
+  deploy-emr-dev:
+    name: Deploy EMR Jobs - Dev
+    runs-on: ubuntu-latest
+    needs: package-emr-jobs
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    environment: dev
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_DEV }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_DEV }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download EMR artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: emr-deployment-package
+        path: dist/emr/
+
+    - name: Upload to S3
+      run: |
+        BUCKET_NAME="${{ secrets.EMR_SCRIPTS_BUCKET_DEV }}"
+
+        # Upload bootstrap script
+        aws s3 cp dist/emr/bootstrap.sh \
+          s3://${BUCKET_NAME}/bootstrap/bootstrap.sh \
+          --region ${{ env.AWS_REGION }}
+
+        # Upload Python modules
+        aws s3 cp dist/emr/python-modules.zip \
+          s3://${BUCKET_NAME}/libs/python-modules.zip \
+          --region ${{ env.AWS_REGION }}
+
+        # Upload all EMR job scripts
+        for script in dist/emr/*.py; do
+          if [ -f "$script" ]; then
+            filename=$(basename "$script")
+            aws s3 cp "$script" \
+              s3://${BUCKET_NAME}/scripts/${filename} \
+              --region ${{ env.AWS_REGION }}
+            echo "Uploaded ${filename}"
+          fi
+        done
+
+        echo "All EMR artifacts uploaded to s3://${BUCKET_NAME}"
+
+    - name: Validate EMR cluster configuration
+      run: |
+        # Check if EMR cluster exists
+        CLUSTER_ID=$(aws emr list-clusters \
+          --active \
+          --region ${{ env.AWS_REGION }} \
+          --query 'Clusters[?Name==`data-pipeline-emr-dev`].Id' \
+          --output text)
+
+        if [ -n "$CLUSTER_ID" ]; then
+          echo "Active EMR cluster found: $CLUSTER_ID"
+          echo "CLUSTER_ID=$CLUSTER_ID" >> $GITHUB_ENV
+        else
+          echo "No active EMR cluster found for dev environment"
+          echo "EMR jobs will be deployed for future cluster use"
+        fi
+
+  deploy-emr-staging:
+    name: Deploy EMR Jobs - Staging
+    runs-on: ubuntu-latest
+    needs: package-emr-jobs
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'
+    environment: staging
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_STAGING }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_STAGING }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download EMR artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: emr-deployment-package
+        path: dist/emr/
+
+    - name: Upload to S3
+      run: |
+        BUCKET_NAME="${{ secrets.EMR_SCRIPTS_BUCKET_STAGING }}"
+
+        aws s3 sync dist/emr/ s3://${BUCKET_NAME}/scripts/ \
+          --exclude "*.zip" \
+          --region ${{ env.AWS_REGION }}
+
+        aws s3 cp dist/emr/python-modules.zip \
+          s3://${BUCKET_NAME}/libs/python-modules.zip \
+          --region ${{ env.AWS_REGION }}
+
+  deploy-emr-prod:
+    name: Deploy EMR Jobs - Production
+    runs-on: ubuntu-latest
+    needs: package-emr-jobs
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    environment: prod
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download EMR artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: emr-deployment-package
+        path: dist/emr/
+
+    - name: Create versioned backup
+      run: |
+        BUCKET_NAME="${{ secrets.EMR_SCRIPTS_BUCKET_PROD }}"
+        TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+
+        # Backup current scripts
+        aws s3 sync s3://${BUCKET_NAME}/scripts/ \
+          s3://${BUCKET_NAME}/backups/${TIMESTAMP}/ \
+          --region ${{ env.AWS_REGION }} || echo "No existing scripts to backup"
+
+    - name: Upload to S3
+      run: |
+        BUCKET_NAME="${{ secrets.EMR_SCRIPTS_BUCKET_PROD }}"
+
+        # Upload new versions
+        aws s3 sync dist/emr/ s3://${BUCKET_NAME}/scripts/ \
+          --exclude "*.zip" \
+          --region ${{ env.AWS_REGION }}
+
+        aws s3 cp dist/emr/python-modules.zip \
+          s3://${BUCKET_NAME}/libs/python-modules.zip \
+          --region ${{ env.AWS_REGION }}
+
+        echo "Deployed EMR jobs to production"
+
+  run-emr-test-job:
+    name: Run EMR Test Job
+    runs-on: ubuntu-latest
+    needs: deploy-emr-dev
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.environment == 'dev' &&
+      github.event.inputs.action == 'run'
+
+    steps:
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_DEV }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_DEV }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Create transient EMR cluster and run job
+      run: |
+        BUCKET_NAME="${{ secrets.EMR_SCRIPTS_BUCKET_DEV }}"
+        SUBNET_ID="${{ secrets.EMR_SUBNET_ID_DEV }}"
+
+        # Create cluster
+        CLUSTER_ID=$(aws emr create-cluster \
+          --name "data-pipeline-test-$(date +%Y%m%d-%H%M%S)" \
+          --release-label emr-6.14.0 \
+          --applications Name=Spark Name=Hadoop \
+          --ec2-attributes "KeyName=${{ secrets.EMR_KEY_PAIR }},SubnetId=${SUBNET_ID}" \
+          --instance-groups \
+            InstanceGroupType=MASTER,InstanceCount=1,InstanceType=m5.xlarge \
+            InstanceGroupType=CORE,InstanceCount=2,InstanceType=m5.xlarge \
+          --bootstrap-actions \
+            Path=s3://${BUCKET_NAME}/bootstrap/bootstrap.sh,Name=CustomBootstrap \
+          --log-uri s3://${BUCKET_NAME}/logs/ \
+          --service-role EMR_DefaultRole \
+          --ec2-attributes InstanceProfile=EMR_EC2_DefaultRole \
+          --auto-terminate \
+          --region ${{ env.AWS_REGION }} \
+          --query 'ClusterId' \
+          --output text)
+
+        echo "Created EMR cluster: $CLUSTER_ID"
+        echo "CLUSTER_ID=$CLUSTER_ID" >> $GITHUB_ENV
+
+        # Wait for cluster to be ready
+        aws emr wait cluster-running --cluster-id $CLUSTER_ID --region ${{ env.AWS_REGION }}
+
+        # Add Spark step
+        STEP_ID=$(aws emr add-steps \
+          --cluster-id $CLUSTER_ID \
+          --steps \
+            Type=Spark,Name="Test Historical Backfill",ActionOnFailure=CONTINUE,\
+            Args=[--deploy-mode,cluster,--py-files,s3://${BUCKET_NAME}/libs/python-modules.zip,\
+                  s3://${BUCKET_NAME}/scripts/historical_backfill.py,\
+                  --date,2024-01-01,--dry-run,true] \
+          --region ${{ env.AWS_REGION }} \
+          --query 'StepIds[0]' \
+          --output text)
+
+        echo "Added step: $STEP_ID"
+
+        # Wait for step completion (with timeout)
+        aws emr wait step-complete \
+          --cluster-id $CLUSTER_ID \
+          --step-id $STEP_ID \
+          --region ${{ env.AWS_REGION }} || echo "Step may have failed or timed out"
+
+        # Get step status
+        STEP_STATUS=$(aws emr describe-step \
+          --cluster-id $CLUSTER_ID \
+          --step-id $STEP_ID \
+          --region ${{ env.AWS_REGION }} \
+          --query 'Step.Status.State' \
+          --output text)
+
+        echo "Step status: $STEP_STATUS"
+
+        if [ "$STEP_STATUS" != "COMPLETED" ]; then
+          echo "EMR step did not complete successfully"
+          exit 1
+        fi
+
+        echo "EMR test job completed successfully"
+
+  deployment-summary:
+    name: EMR Deployment Summary
+    runs-on: ubuntu-latest
+    needs: [deploy-emr-dev, deploy-emr-staging, deploy-emr-prod]
+    if: always()
+
+    steps:
+    - name: Summary
+      run: |
+        echo "EMR Jobs Deployment Summary:"
+        echo "- Dev: ${{ needs.deploy-emr-dev.result }}"
+        echo "- Staging: ${{ needs.deploy-emr-staging.result }}"
+        echo "- Prod: ${{ needs.deploy-emr-prod.result }}"

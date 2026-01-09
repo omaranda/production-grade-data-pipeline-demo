@@ -1,0 +1,66 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing deployment dependencies..."
+      - pip install --upgrade pip
+      - pip install -r requirements.txt
+      - pip install awscli boto3
+
+  pre_build:
+    commands:
+      - echo "Preparing deployment artifacts..."
+      - echo "Environment - $ENVIRONMENT"
+      - echo "AWS Region - $AWS_REGION"
+      - aws --version
+
+  build:
+    commands:
+      - echo "Building deployment packages..."
+
+      # Build Lambda deployment package
+      - mkdir -p dist/lambda
+      - pip install -r requirements.txt -t dist/lambda/package
+      - cp -r python/ dist/lambda/package/
+      - cp -r ingestion/ dist/lambda/package/ || true
+      - cd dist/lambda/package && zip -r ../lambda-deployment.zip . && cd ../../..
+
+      # Build Glue packages
+      - mkdir -p dist/glue
+      - cd python && zip -r ../dist/glue/python-libs.zip . && cd ..
+      - cp etl/glue_jobs/*.py dist/glue/ || true
+
+      # Build EMR packages
+      - mkdir -p dist/emr
+      - cd python && zip -r ../dist/emr/python-modules.zip . && cd ..
+      - cp etl/emr_jobs/*.py dist/emr/ || true
+
+      - echo "Deployment packages built successfully"
+
+  post_build:
+    commands:
+      - echo "Uploading artifacts to S3..."
+
+      # Upload Lambda package
+      - aws s3 cp dist/lambda/lambda-deployment.zip s3://${DEPLOYMENT_BUCKET}/lambda/${CODEBUILD_RESOLVED_SOURCE_VERSION}/lambda-deployment.zip --region $AWS_REGION
+
+      # Upload Glue packages
+      - aws s3 sync dist/glue/ s3://${DEPLOYMENT_BUCKET}/glue/${CODEBUILD_RESOLVED_SOURCE_VERSION}/ --region $AWS_REGION
+
+      # Upload EMR packages
+      - aws s3 sync dist/emr/ s3://${DEPLOYMENT_BUCKET}/emr/${CODEBUILD_RESOLVED_SOURCE_VERSION}/ --region $AWS_REGION
+
+      - echo "Deployment completed successfully"
+      - echo "Deployment version - ${CODEBUILD_RESOLVED_SOURCE_VERSION}"
+
+artifacts:
+  files:
+    - 'dist/**/*'
+  name: deployment-artifacts
+
+cache:
+  paths:
+    - '/root/.cache/pip/**/*'

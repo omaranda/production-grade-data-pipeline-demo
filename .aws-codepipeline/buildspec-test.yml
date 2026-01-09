@@ -1,0 +1,72 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing dependencies..."
+      - pip install --upgrade pip
+      - pip install -r requirements.txt
+      - pip install -r requirements-dev.txt
+
+  pre_build:
+    commands:
+      - echo "Running pre-build checks..."
+      - python --version
+      - pip --version
+      - echo "Starting code quality checks"
+
+  build:
+    commands:
+      - echo "Running linting and tests..."
+      # Code formatting check
+      - black --check python/ etl/ tests/ || exit 1
+
+      # Linting
+      - flake8 python/ etl/ tests/ --count --statistics
+
+      # Type checking
+      - mypy python/ etl/ --ignore-missing-imports --no-strict-optional || true
+
+      # Run tests with coverage
+      - pytest tests/ -v --cov=python --cov=etl --cov-report=xml --cov-report=html --cov-report=term-missing --junit-xml=test-results.xml
+
+      # SQL validation
+      - pip install sqlfluff
+      - sqlfluff lint sql/ --dialect postgres --exclude-rules L034,L036 || true
+
+  post_build:
+    commands:
+      - echo "Build completed on $(date)"
+      - echo "Test results generated"
+
+reports:
+  pytest_reports:
+    files:
+      - 'test-results.xml'
+    file-format: 'JUNITXML'
+
+  coverage_reports:
+    files:
+      - 'coverage.xml'
+    file-format: 'COBERTURAXML'
+
+artifacts:
+  files:
+    - '**/*'
+  secondary-artifacts:
+    coverage:
+      files:
+        - 'coverage.xml'
+        - 'htmlcov/**/*'
+      name: coverage-report
+
+    test_results:
+      files:
+        - 'test-results.xml'
+      name: test-results
+
+cache:
+  paths:
+    - '/root/.cache/pip/**/*'

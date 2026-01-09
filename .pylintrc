@@ -1,0 +1,46 @@
+[MASTER]
+ignore=CVS,.git,__pycache__,.pytest_cache,venv,.venv,dist,build
+ignore-patterns=test_.*?py
+jobs=4
+
+[MESSAGES CONTROL]
+disable=
+    C0111,  # missing-docstring
+    C0103,  # invalid-name
+    R0903,  # too-few-public-methods
+    R0913,  # too-many-arguments
+    W0511,  # fixme
+    C0415,  # import-outside-toplevel
+
+[REPORTS]
+output-format=text
+reports=no
+score=yes
+
+[BASIC]
+good-names=i,j,k,ex,Run,_,id,db,df,s3
+const-rgx=(([A-Z_][A-Z0-9_]*)|(__.*__))$
+variable-rgx=[a-z_][a-z0-9_]{2,30}$
+
+[FORMAT]
+max-line-length=120
+indent-string='    '
+max-module-lines=1000
+
+[DESIGN]
+max-args=7
+max-locals=15
+max-returns=6
+max-branches=12
+max-statements=50
+max-parents=7
+max-attributes=10
+
+[IMPORTS]
+allow-wildcard-with-all=no
+
+[CLASSES]
+defining-attr-methods=__init__,__new__,setUp
+
+[EXCEPTIONS]
+overgeneral-exceptions=Exception

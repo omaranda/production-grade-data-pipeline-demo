@@ -1,0 +1,299 @@
+name: Deploy Lambda Functions
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'python/**'
+      - 'ingestion/**'
+      - '.github/workflows/deploy-lambda.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      function_name:
+        description: 'Specific Lambda function to deploy (leave empty for all)'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: 'us-east-1'
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  build-lambda-package:
+    name: Build Lambda Deployment Package
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Create Lambda deployment packages
+      run: |
+        mkdir -p dist/lambda
+
+        # Install dependencies in a temporary directory
+        pip install -r requirements.txt -t ./package
+
+        # Copy Python modules
+        cp -r python/ ./package/
+
+        # Copy ingestion Lambda functions
+        if [ -d "ingestion" ]; then
+          cp -r ingestion/ ./package/
+        fi
+
+        # Create zip file for each Lambda function
+        cd package
+        zip -r ../dist/lambda/lambda-deployment-package.zip .
+        cd ..
+
+        echo "Lambda package size:"
+        du -h dist/lambda/lambda-deployment-package.zip
+
+    - name: Upload Lambda package artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: lambda-deployment-package
+        path: dist/lambda/lambda-deployment-package.zip
+        retention-days: 30
+
+  deploy-lambda-dev:
+    name: Deploy Lambda - Dev
+    runs-on: ubuntu-latest
+    needs: build-lambda-package
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    environment: dev
+
+    strategy:
+      matrix:
+        function:
+          - api-ingestion
+          - s3-event-processor
+          - data-validator
+          - metadata-extractor
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_DEV }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_DEV }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Lambda package
+      uses: actions/download-artifact@v4
+      with:
+        name: lambda-deployment-package
+        path: dist/lambda/
+
+    - name: Deploy Lambda function
+      run: |
+        FUNCTION_NAME="data-pipeline-${{ matrix.function }}-dev"
+
+        # Check if specific function filter is applied
+        if [ -n "${{ github.event.inputs.function_name }}" ]; then
+          if [ "${{ matrix.function }}" != "${{ github.event.inputs.function_name }}" ]; then
+            echo "Skipping ${{ matrix.function }} - not matching filter"
+            exit 0
+          fi
+        fi
+
+        # Update Lambda function code
+        aws lambda update-function-code \
+          --function-name $FUNCTION_NAME \
+          --zip-file fileb://dist/lambda/lambda-deployment-package.zip \
+          --region ${{ env.AWS_REGION }} || echo "Function $FUNCTION_NAME not found, skipping"
+
+        # Wait for update to complete
+        aws lambda wait function-updated \
+          --function-name $FUNCTION_NAME \
+          --region ${{ env.AWS_REGION }} || true
+
+        # Update environment variables if needed
+        if [ -f "ingestion/${{ matrix.function }}/config.json" ]; then
+          aws lambda update-function-configuration \
+            --function-name $FUNCTION_NAME \
+            --environment "Variables={$(cat ingestion/${{ matrix.function }}/config.json | jq -r 'to_entries | map("\(.key)=\(.value|tostring)") | join(",")' || echo 'ENVIRONMENT=dev')}" \
+            --region ${{ env.AWS_REGION }} || true
+        fi
+
+        echo "Deployed $FUNCTION_NAME successfully"
+
+    - name: Test Lambda function
+      run: |
+        FUNCTION_NAME="data-pipeline-${{ matrix.function }}-dev"
+
+        # Invoke Lambda with test payload
+        aws lambda invoke \
+          --function-name $FUNCTION_NAME \
+          --payload '{"test": true, "dry_run": true}' \
+          --region ${{ env.AWS_REGION }} \
+          response.json || echo "Test invocation failed or function not found"
+
+        if [ -f response.json ]; then
+          echo "Lambda response:"
+          cat response.json
+        fi
+
+  deploy-lambda-staging:
+    name: Deploy Lambda - Staging
+    runs-on: ubuntu-latest
+    needs: build-lambda-package
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'
+    environment: staging
+
+    strategy:
+      matrix:
+        function:
+          - api-ingestion
+          - s3-event-processor
+          - data-validator
+          - metadata-extractor
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_STAGING }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_STAGING }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Lambda package
+      uses: actions/download-artifact@v4
+      with:
+        name: lambda-deployment-package
+        path: dist/lambda/
+
+    - name: Deploy Lambda function
+      run: |
+        FUNCTION_NAME="data-pipeline-${{ matrix.function }}-staging"
+
+        aws lambda update-function-code \
+          --function-name $FUNCTION_NAME \
+          --zip-file fileb://dist/lambda/lambda-deployment-package.zip \
+          --region ${{ env.AWS_REGION }}
+
+        aws lambda wait function-updated \
+          --function-name $FUNCTION_NAME \
+          --region ${{ env.AWS_REGION }}
+
+  deploy-lambda-prod:
+    name: Deploy Lambda - Production
+    runs-on: ubuntu-latest
+    needs: build-lambda-package
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    environment: prod
+
+    strategy:
+      matrix:
+        function:
+          - api-ingestion
+          - s3-event-processor
+          - data-validator
+          - metadata-extractor
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Lambda package
+      uses: actions/download-artifact@v4
+      with:
+        name: lambda-deployment-package
+        path: dist/lambda/
+
+    - name: Deploy Lambda function with alias
+      run: |
+        FUNCTION_NAME="data-pipeline-${{ matrix.function }}-prod"
+
+        # Update function code
+        VERSION=$(aws lambda update-function-code \
+          --function-name $FUNCTION_NAME \
+          --zip-file fileb://dist/lambda/lambda-deployment-package.zip \
+          --region ${{ env.AWS_REGION }} \
+          --query 'Version' \
+          --output text)
+
+        # Wait for update
+        aws lambda wait function-updated \
+          --function-name $FUNCTION_NAME \
+          --region ${{ env.AWS_REGION }}
+
+        # Publish new version
+        NEW_VERSION=$(aws lambda publish-version \
+          --function-name $FUNCTION_NAME \
+          --description "Deployed from GitHub Actions on $(date)" \
+          --region ${{ env.AWS_REGION }} \
+          --query 'Version' \
+          --output text)
+
+        # Update alias to point to new version
+        aws lambda update-alias \
+          --function-name $FUNCTION_NAME \
+          --name live \
+          --function-version $NEW_VERSION \
+          --region ${{ env.AWS_REGION }} || \
+        aws lambda create-alias \
+          --function-name $FUNCTION_NAME \
+          --name live \
+          --function-version $NEW_VERSION \
+          --region ${{ env.AWS_REGION }}
+
+        echo "Deployed version $NEW_VERSION to production with alias 'live'"
+
+    - name: Run smoke tests
+      run: |
+        FUNCTION_NAME="data-pipeline-${{ matrix.function }}-prod"
+
+        # Run smoke test
+        aws lambda invoke \
+          --function-name $FUNCTION_NAME:live \
+          --payload '{"test": true, "smoke_test": true}' \
+          --region ${{ env.AWS_REGION }} \
+          smoke-test-response.json
+
+        echo "Smoke test response:"
+        cat smoke-test-response.json
+
+  deployment-summary:
+    name: Deployment Summary
+    runs-on: ubuntu-latest
+    needs: [deploy-lambda-dev, deploy-lambda-staging, deploy-lambda-prod]
+    if: always()
+
+    steps:
+    - name: Deployment Summary
+      run: |
+        echo "Lambda Deployment Summary:"
+        echo "- Dev: ${{ needs.deploy-lambda-dev.result }}"
+        echo "- Staging: ${{ needs.deploy-lambda-staging.result }}"
+        echo "- Prod: ${{ needs.deploy-lambda-prod.result }}"

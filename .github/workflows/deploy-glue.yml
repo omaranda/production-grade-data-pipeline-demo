@@ -1,0 +1,339 @@
+name: Deploy Glue Jobs
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'etl/glue_jobs/**'
+      - 'python/**'
+      - '.github/workflows/deploy-glue.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      job_name:
+        description: 'Specific Glue job to deploy (leave empty for all)'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: 'us-east-1'
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  package-glue-jobs:
+    name: Package Glue Jobs
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Create Glue job packages
+      run: |
+        mkdir -p dist/glue
+
+        # Package Python dependencies as wheel files
+        pip wheel -r requirements.txt -w dist/glue/wheels/
+
+        # Create Python library package for shared modules
+        cd python
+        zip -r ../dist/glue/python-libs.zip .
+        cd ..
+
+        # Copy Glue job scripts
+        if [ -d "etl/glue_jobs" ]; then
+          cp -r etl/glue_jobs/* dist/glue/
+        fi
+
+        echo "Glue packages created:"
+        ls -lh dist/glue/
+
+    - name: Upload Glue artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: glue-deployment-package
+        path: dist/glue/
+        retention-days: 30
+
+  deploy-glue-dev:
+    name: Deploy Glue Jobs - Dev
+    runs-on: ubuntu-latest
+    needs: package-glue-jobs
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'dev')
+    environment: dev
+
+    strategy:
+      matrix:
+        job:
+          - raw-to-stage
+          - stage-to-curated
+          - dimension-loader
+          - fact-loader
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_DEV }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_DEV }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Glue artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: glue-deployment-package
+        path: dist/glue/
+
+    - name: Upload to S3
+      run: |
+        BUCKET_NAME="${{ secrets.GLUE_SCRIPTS_BUCKET_DEV }}"
+        JOB_NAME="${{ matrix.job }}"
+
+        # Upload Python libraries
+        aws s3 cp dist/glue/python-libs.zip \
+          s3://${BUCKET_NAME}/libs/python-libs.zip \
+          --region ${{ env.AWS_REGION }}
+
+        # Upload job script
+        if [ -f "dist/glue/${JOB_NAME}.py" ]; then
+          aws s3 cp dist/glue/${JOB_NAME}.py \
+            s3://${BUCKET_NAME}/scripts/${JOB_NAME}.py \
+            --region ${{ env.AWS_REGION }}
+        else
+          echo "Job script ${JOB_NAME}.py not found, skipping"
+          exit 0
+        fi
+
+        echo "Uploaded Glue job artifacts to S3"
+
+    - name: Update Glue job
+      run: |
+        BUCKET_NAME="${{ secrets.GLUE_SCRIPTS_BUCKET_DEV }}"
+        JOB_NAME="data-pipeline-${{ matrix.job }}-dev"
+
+        # Check if specific job filter is applied
+        if [ -n "${{ github.event.inputs.job_name }}" ]; then
+          if [ "${{ matrix.job }}" != "${{ github.event.inputs.job_name }}" ]; then
+            echo "Skipping ${{ matrix.job }} - not matching filter"
+            exit 0
+          fi
+        fi
+
+        # Update Glue job
+        aws glue update-job \
+          --job-name $JOB_NAME \
+          --job-update "{
+            \"Command\": {
+              \"Name\": \"glueetl\",
+              \"ScriptLocation\": \"s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py\",
+              \"PythonVersion\": \"3\"
+            },
+            \"DefaultArguments\": {
+              \"--extra-py-files\": \"s3://${BUCKET_NAME}/libs/python-libs.zip\",
+              \"--enable-metrics\": \"true\",
+              \"--enable-spark-ui\": \"true\",
+              \"--spark-event-logs-path\": \"s3://${BUCKET_NAME}/spark-logs/\",
+              \"--enable-job-insights\": \"true\",
+              \"--enable-glue-datacatalog\": \"true\",
+              \"--job-language\": \"python\",
+              \"--TempDir\": \"s3://${BUCKET_NAME}/temp/\"
+            }
+          }" \
+          --region ${{ env.AWS_REGION }} || echo "Job $JOB_NAME not found, may need to be created via Terraform"
+
+        echo "Updated Glue job: $JOB_NAME"
+
+    - name: Test Glue job (dry run)
+      run: |
+        JOB_NAME="data-pipeline-${{ matrix.job }}-dev"
+
+        # Start job run with test parameters
+        RUN_ID=$(aws glue start-job-run \
+          --job-name $JOB_NAME \
+          --arguments '{"--dryrun":"true","--test":"true"}' \
+          --region ${{ env.AWS_REGION }} \
+          --query 'JobRunId' \
+          --output text) || echo "Could not start test run"
+
+        if [ -n "$RUN_ID" ]; then
+          echo "Started test run: $RUN_ID"
+          echo "Check CloudWatch Logs for results"
+        fi
+
+  deploy-glue-staging:
+    name: Deploy Glue Jobs - Staging
+    runs-on: ubuntu-latest
+    needs: package-glue-jobs
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging'
+    environment: staging
+
+    strategy:
+      matrix:
+        job:
+          - raw-to-stage
+          - stage-to-curated
+          - dimension-loader
+          - fact-loader
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_STAGING }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_STAGING }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Glue artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: glue-deployment-package
+        path: dist/glue/
+
+    - name: Upload to S3 and Update Job
+      run: |
+        BUCKET_NAME="${{ secrets.GLUE_SCRIPTS_BUCKET_STAGING }}"
+        JOB_NAME="data-pipeline-${{ matrix.job }}-staging"
+
+        # Upload artifacts
+        aws s3 cp dist/glue/python-libs.zip \
+          s3://${BUCKET_NAME}/libs/python-libs.zip \
+          --region ${{ env.AWS_REGION }}
+
+        aws s3 cp dist/glue/${{ matrix.job }}.py \
+          s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py \
+          --region ${{ env.AWS_REGION }}
+
+        # Update job
+        aws glue update-job \
+          --job-name $JOB_NAME \
+          --job-update "{
+            \"Command\": {
+              \"Name\": \"glueetl\",
+              \"ScriptLocation\": \"s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py\"
+            },
+            \"DefaultArguments\": {
+              \"--extra-py-files\": \"s3://${BUCKET_NAME}/libs/python-libs.zip\"
+            }
+          }" \
+          --region ${{ env.AWS_REGION }}
+
+  deploy-glue-prod:
+    name: Deploy Glue Jobs - Production
+    runs-on: ubuntu-latest
+    needs: package-glue-jobs
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod'
+    environment: prod
+
+    strategy:
+      matrix:
+        job:
+          - raw-to-stage
+          - stage-to-curated
+          - dimension-loader
+          - fact-loader
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Glue artifacts
+      uses: actions/download-artifact@v4
+      with:
+        name: glue-deployment-package
+        path: dist/glue/
+
+    - name: Create versioned backup
+      run: |
+        BUCKET_NAME="${{ secrets.GLUE_SCRIPTS_BUCKET_PROD }}"
+        TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+
+        # Backup current version
+        aws s3 cp s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py \
+          s3://${BUCKET_NAME}/backups/${{ matrix.job }}-${TIMESTAMP}.py \
+          --region ${{ env.AWS_REGION }} || echo "No existing script to backup"
+
+    - name: Upload to S3 and Update Job
+      run: |
+        BUCKET_NAME="${{ secrets.GLUE_SCRIPTS_BUCKET_PROD }}"
+        JOB_NAME="data-pipeline-${{ matrix.job }}-prod"
+
+        # Upload new version
+        aws s3 cp dist/glue/python-libs.zip \
+          s3://${BUCKET_NAME}/libs/python-libs.zip \
+          --region ${{ env.AWS_REGION }}
+
+        aws s3 cp dist/glue/${{ matrix.job }}.py \
+          s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py \
+          --region ${{ env.AWS_REGION }}
+
+        # Update job
+        aws glue update-job \
+          --job-name $JOB_NAME \
+          --job-update "{
+            \"Command\": {
+              \"Name\": \"glueetl\",
+              \"ScriptLocation\": \"s3://${BUCKET_NAME}/scripts/${{ matrix.job }}.py\"
+            },
+            \"DefaultArguments\": {
+              \"--extra-py-files\": \"s3://${BUCKET_NAME}/libs/python-libs.zip\"
+            }
+          }" \
+          --region ${{ env.AWS_REGION }}
+
+        echo "Deployed $JOB_NAME to production"
+
+  update-glue-triggers:
+    name: Update Glue Triggers
+    runs-on: ubuntu-latest
+    needs: [deploy-glue-dev, deploy-glue-staging, deploy-glue-prod]
+    if: always() && !cancelled()
+
+    steps:
+    - name: Determine environment
+      id: env
+      run: |
+        if [ "${{ github.event.inputs.environment }}" != "" ]; then
+          echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
+        else
+          echo "environment=dev" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets[format('AWS_ACCESS_KEY_ID_{0}', steps.env.outputs.environment)] }}
+        aws-secret-access-key: ${{ secrets[format('AWS_SECRET_ACCESS_KEY_{0}', steps.env.outputs.environment)] }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Refresh Glue triggers
+      run: |
+        echo "Glue jobs updated successfully"
+        echo "Triggers will use the new job versions automatically"
