@@ -1,4 +1,4 @@
-# Production-Grade Data Pipeline Demo
+# Production‑Grade AWS Data Platform (ETL/ELT · Redshift · IaC)
 
 A production-grade data engineering platform demonstrating end-to-end ETL/ELT pipelines on AWS, featuring advanced Python scripting, complex SQL analytics, and comprehensive data architecture.
 
